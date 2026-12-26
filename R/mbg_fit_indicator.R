@@ -63,7 +63,7 @@
 #'   argument does NOT resample the raster. Default \code{0.04166667}
 #'   (\eqn{\approx} 5 km at the equator).
 #' @param n_samples Integer. Number of posterior draws drawn from the
-#'   fitted model. Default \code{250}.
+#'   fitted model. Default \code{1000}.
 #' @param seed Integer. RNG seed for reproducibility. Default \code{1}.
 #' @param cluster_cols Named list mapping the canonical cluster columns
 #'   to user-supplied column names. Defaults to
@@ -180,7 +180,7 @@ fit_mbg_indicator <- function(
   output_levels = NULL,
   covariates = NULL,
   pixel_size = 0.04166667,
-  n_samples = 250,
+  n_samples = 1000,
   seed = 1,
   cluster_cols = list(
     cluster_id = "cluster_id",
@@ -729,10 +729,11 @@ fit_mbg_indicator <- function(
     model_runner <- do.call(MbgModelRunner$new, runner_args)
 
     if (isTRUE(verbose)) {
-      model_runner$run_mbg_pipeline()
+      model_runner$run_mbg_pipeline(n_samples = n_samples)
     } else {
       suppressMessages(invisible(utils::capture.output(
-        model_runner$run_mbg_pipeline(), type = "output"
+        model_runner$run_mbg_pipeline(n_samples = n_samples),
+        type = "output"
       )))
     }
 

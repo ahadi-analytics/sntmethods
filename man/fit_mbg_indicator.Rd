@@ -16,7 +16,7 @@ fit_mbg_indicator(
   output_levels = NULL,
   covariates = NULL,
   pixel_size = 0.04166667,
-  n_samples = 250,
+  n_samples = 1000,
   seed = 1,
   cluster_cols = list(cluster_id = "cluster_id", x = "x", y = "y", indicator =
     "indicator", samplesize = "samplesize"),
@@ -73,7 +73,7 @@ argument does NOT resample the raster. Default \code{0.04166667}
 (\eqn{\approx} 5 km at the equator).}
 
 \item{n_samples}{Integer. Number of posterior draws drawn from the
-fitted model. Default \code{250}.}
+fitted model. Default \code{1000}.}
 
 \item{seed}{Integer. RNG seed for reproducibility. Default \code{1}.}
 

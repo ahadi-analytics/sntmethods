@@ -432,3 +432,20 @@ test_that("run_mbg_pipeline model step does not pull towards 50%", {
   )
   expect_lt(far, 0.15)
 })
+
+test_that("fit_mbg_indicator uses the requested number of draws", {
+  .skip_unless_spatial()
+  testthat::skip_if_not_installed("sn")
+  testthat::skip_if_not_installed("qs2")
+  testthat::skip_on_cran()
+  m <- .mock_low_prevalence()
+  fit <- fit_mbg_indicator(
+    cluster_data      = m$cd,
+    indicator_name    = "test",
+    population_raster = m$pop,
+    adm2_sf           = m$adm2,
+    n_samples         = 30,
+    verbose           = FALSE
+  )
+  expect_equal(ncol(fit$model_runner$grid_cell_predictions$cell_draws), 30L)
+})
