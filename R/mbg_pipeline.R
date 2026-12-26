@@ -2788,11 +2788,6 @@ run_mbg_pipeline <- function(
     cli::cli_alert_info("ID raster dims: {.val {terra::nrow(id_raster)}} x {.val {terra::ncol(id_raster)}}")
   }
 
-  # Intercept-only model
-  covariates <- list(
-    intercept = terra::setValues(id_raster, 1)
-  )
-
   # ---- Cache aggregation table ----
   agg_file <- fs::path(
     output_dirs$intermediate,
@@ -2828,7 +2823,10 @@ run_mbg_pipeline <- function(
   model_runner <- MbgModelRunner$new(
     input_data = cluster_dt,
     id_raster = id_raster,
-    covariate_rasters = covariates,
+    # Intercept-only model. Do not pass a constant raster as a covariate: mbg
+    # shrinks covariates towards zero, which pulls estimates towards 50%.
+    covariate_rasters = NULL,
+    use_covariates = FALSE,
     aggregation_table = aggregation_table,
     aggregation_levels = agg_levels,
     population_raster = pop_rast,

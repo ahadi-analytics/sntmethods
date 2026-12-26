@@ -56,7 +56,7 @@
 #'   Defaults to all admin levels for which a shapefile was supplied.
 #' @param covariates Optional named list of \code{terra::SpatRaster}
 #'   objects to use as covariates. If \code{NULL}, an intercept-only
-#'   constant raster is built automatically (pure spatial smoothing).
+#'   model is fitted (pure spatial smoothing).
 #' @param pixel_size Numeric. Informational pixel size in degrees,
 #'   echoed in \code{$inputs} for downstream reporting. The actual
 #'   prediction grid is inherited from \code{population_raster}; this
@@ -545,10 +545,13 @@ fit_mbg_indicator <- function(
 
   ## ---- 5) Covariates -------------------------------------------------------
 
-  if (is.null(covariates)) {
-    covariates <- list(intercept = terra::setValues(id_raster, 1))
-  }
-  if (!is.list(covariates) || is.null(names(covariates))) {
+  # With no covariates, mbg fits its own intercept. Do not pass a constant
+  # raster instead: mbg shrinks covariates towards zero, which pulls estimates
+  # towards 50%.
+  use_covariates <- !is.null(covariates)
+  if (
+    use_covariates && (!is.list(covariates) || is.null(names(covariates)))
+  ) {
     cli::cli_abort("{.arg covariates} must be a named list of {.cls SpatRaster}.")
   }
 
@@ -685,7 +688,7 @@ fit_mbg_indicator <- function(
     MbgModelRunner <- utils::getFromNamespace("MbgModelRunner", "mbg")
 
     runner_reserved <- c(
-      "input_data", "id_raster", "covariate_rasters",
+      "input_data", "id_raster", "covariate_rasters", "use_covariates",
       "aggregation_table", "aggregation_levels",
       "population_raster", "verbose"
     )
@@ -715,6 +718,7 @@ fit_mbg_indicator <- function(
         input_data         = cd,
         id_raster          = id_raster,
         covariate_rasters  = covariates,
+        use_covariates     = use_covariates,
         aggregation_table  = agg_tables[[primary_level]],
         aggregation_levels = agg_levels_runner,
         population_raster  = population_raster,

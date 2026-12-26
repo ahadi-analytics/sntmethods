@@ -64,7 +64,7 @@ Defaults to all admin levels for which a shapefile was supplied.}
 
 \item{covariates}{Optional named list of \code{terra::SpatRaster}
 objects to use as covariates. If \code{NULL}, an intercept-only
-constant raster is built automatically (pure spatial smoothing).}
+model is fitted (pure spatial smoothing).}
 
 \item{pixel_size}{Numeric. Informational pixel size in degrees,
 echoed in \code{$inputs} for downstream reporting. The actual

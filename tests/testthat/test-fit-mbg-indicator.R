@@ -364,3 +364,71 @@ test_that("fit_mbg_indicator drops sf geometry from cluster_data", {
     "shapefile"
   )
 })
+
+# ---- Intercept handling ----------------------------------------------------
+# Regression tests: a constant raster passed to mbg as a covariate is shrunk
+# towards zero, so estimates far from clusters drift towards 50%.
+
+.mock_low_prevalence <- function() {
+  set.seed(1)
+  n <- 80
+  cd <- data.frame(
+    cluster_id = seq_len(n),
+    x          = stats::runif(n, 30, 30.4),
+    y          = stats::runif(n, -2, -1.6),
+    samplesize = 50L
+  )
+  cd$indicator <- stats::rbinom(n, cd$samplesize, 0.05)
+  adm2 <- .mock_admin_sf(4)
+  adm2$adm0 <- "A"
+  adm2$adm1 <- "B"
+  adm2$adm2 <- adm2$shapeName
+  set.seed(1)
+  list(cd = cd, adm2 = adm2, pop = .mock_pop_raster(adm2))
+}
+
+test_that("fit_mbg_indicator does not pull low prevalence towards 50%", {
+  .skip_unless_spatial()
+  testthat::skip_if_not_installed("sn")
+  testthat::skip_if_not_installed("qs2")
+  testthat::skip_on_cran()
+  m <- .mock_low_prevalence()
+  fit <- fit_mbg_indicator(
+    cluster_data      = m$cd,
+    indicator_name    = "test",
+    population_raster = m$pop,
+    adm2_sf           = m$adm2,
+    verbose           = FALSE
+  )
+  expect_false(fit$model_runner$use_covariates)
+  far <- max(terra::values(fit$cell_predictions$mean), na.rm = TRUE)
+  expect_lt(far, 0.15)
+})
+
+test_that("run_mbg_pipeline model step does not pull towards 50%", {
+  .skip_unless_spatial()
+  testthat::skip_if_not_installed("sn")
+  testthat::skip_if_not_installed("arrow")
+  testthat::skip_on_cran()
+  m <- .mock_low_prevalence()
+  out <- tempfile("mbg")
+  dir.create(out)
+  on.exit(unlink(out, recursive = TRUE), add = TRUE)
+  pop_file <- file.path(out, "pop.tif")
+  terra::writeRaster(m$pop, pop_file)
+  fit <- .run_single_mbg(
+    cluster_dt   = data.table::as.data.table(m$cd),
+    adm2_sf      = m$adm2,
+    pop_rast     = terra::rast(pop_file),
+    indicator_name = "test",
+    output_dirs  = list(intermediate = out, rasters = out),
+    country_iso3 = "AAA",
+    survey_year  = 2022,
+    save_rasters = FALSE,
+    cache        = FALSE
+  )
+  far <- max(
+    terra::values(fit$cell_predictions$cell_pred_mean), na.rm = TRUE
+  )
+  expect_lt(far, 0.15)
+})
