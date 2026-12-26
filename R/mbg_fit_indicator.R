@@ -64,7 +64,10 @@
 #'   (\eqn{\approx} 5 km at the equator).
 #' @param n_samples Integer. Number of posterior draws drawn from the
 #'   fitted model. Default \code{1000}.
-#' @param seed Integer. RNG seed for reproducibility. Default \code{1}.
+#' @param seed Integer. Recorded in \code{$inputs} and in the cache file
+#'   name only. It does NOT make results repeatable: INLA draws the
+#'   posterior samples with its own random number generator, and
+#'   \code{mbg} has no argument for passing it a seed. Default \code{1}.
 #' @param cluster_cols Named list mapping the canonical cluster columns
 #'   to user-supplied column names. Defaults to
 #'   \code{list(cluster_id = "cluster_id", x = "x", y = "y", indicator
@@ -98,7 +101,8 @@
 #' @param overwrite Logical. If \code{TRUE}, ignore existing cell-
 #'   prediction cache entries and always refit. Default \code{FALSE}.
 #' @param return_draws Logical. If \code{TRUE}, the full
-#'   \code{n_pixel x n_samples} draws matrix is returned in
+#'   \code{n_pixel x n_samples} draws matrix (one row per non-missing
+#'   pixel of \code{$id_raster}, in cell order) is returned in
 #'   \code{$cell_predictions$draws}. Default \code{FALSE} (memory-
 #'   conservative).
 #' @param verbose Logical. If \code{TRUE}, print step-by-step CLI
@@ -662,12 +666,14 @@ fit_mbg_indicator <- function(
   ) {
     cached <- tryCatch(qs2::qs_read(cell_pred_cache), error = function(e) NULL)
     expected_n <- terra::ncell(id_raster)
+    # mbg returns draws for non-missing pixels only
+    expected_draw_rows <- sum(!is.na(terra::values(id_raster, mat = FALSE)))
     cache_ok <- !is.null(cached) &&
       is.numeric(cached$mean_vec)  && length(cached$mean_vec)  == expected_n &&
       is.numeric(cached$lower_vec) && length(cached$lower_vec) == expected_n &&
       is.numeric(cached$upper_vec) && length(cached$upper_vec) == expected_n
     draws_ok <- !isTRUE(return_draws) ||
-      (is.matrix(cached$draws) && nrow(cached$draws) == expected_n)
+      (is.matrix(cached$draws) && nrow(cached$draws) == expected_draw_rows)
 
     if (cache_ok && draws_ok) {
       if (verbose) cli::cli_alert_info("Using cached cell predictions ({indicator_name})")
@@ -746,7 +752,7 @@ fit_mbg_indicator <- function(
     cell_preds$mean  <- .as_rast(cp$cell_pred_mean)
     cell_preds$lower <- .as_rast(cp$cell_pred_lower)
     cell_preds$upper <- .as_rast(cp$cell_pred_upper)
-    if (isTRUE(return_draws)) cell_preds$draws <- cp$cell_pred_draws
+    if (isTRUE(return_draws)) cell_preds$draws <- cp$cell_draws
 
     # Cache cell predictions
     if (!is.null(cell_pred_cache)) {
@@ -754,7 +760,7 @@ fit_mbg_indicator <- function(
         mean_vec  = terra::values(cell_preds$mean,  mat = FALSE),
         lower_vec = terra::values(cell_preds$lower, mat = FALSE),
         upper_vec = terra::values(cell_preds$upper, mat = FALSE),
-        draws     = if (isTRUE(return_draws)) cp$cell_pred_draws else NULL,
+        draws     = if (isTRUE(return_draws)) cp$cell_draws else NULL,
         meta = list(
           indicator_name = indicator_name,
           n_samples = n_samples, seed = seed,

@@ -75,7 +75,10 @@ argument does NOT resample the raster. Default \code{0.04166667}
 \item{n_samples}{Integer. Number of posterior draws drawn from the
 fitted model. Default \code{1000}.}
 
-\item{seed}{Integer. RNG seed for reproducibility. Default \code{1}.}
+\item{seed}{Integer. Recorded in \code{$inputs} and in the cache file
+name only. It does NOT make results repeatable: INLA draws the
+posterior samples with its own random number generator, and
+\code{mbg} has no argument for passing it a seed. Default \code{1}.}
 
 \item{cluster_cols}{Named list mapping the canonical cluster columns
 to user-supplied column names. Defaults to
@@ -120,7 +123,8 @@ read (but still written if \code{cache_dir} is set). Default
 prediction cache entries and always refit. Default \code{FALSE}.}
 
 \item{return_draws}{Logical. If \code{TRUE}, the full
-\code{n_pixel x n_samples} draws matrix is returned in
+\code{n_pixel x n_samples} draws matrix (one row per non-missing
+pixel of \code{$id_raster}, in cell order) is returned in
 \code{$cell_predictions$draws}. Default \code{FALSE} (memory-
 conservative).}
 

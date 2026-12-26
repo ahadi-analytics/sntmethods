@@ -449,3 +449,40 @@ test_that("fit_mbg_indicator uses the requested number of draws", {
   )
   expect_equal(ncol(fit$model_runner$grid_cell_predictions$cell_draws), 30L)
 })
+
+test_that("fit_mbg_indicator returns draws and reuses them from the cache", {
+  .skip_unless_spatial()
+  testthat::skip_if_not_installed("sn")
+  testthat::skip_if_not_installed("qs2")
+  testthat::skip_if_not_installed("arrow")
+  testthat::skip_on_cran()
+  m <- .mock_low_prevalence()
+  # drop one polygon, so some cells are missing and draws have fewer rows
+  m$adm2 <- m$adm2[1:3, ]
+  cache <- tempfile("mbg")
+  dir.create(cache)
+  on.exit(unlink(cache, recursive = TRUE), add = TRUE)
+  run <- function() {
+    fit_mbg_indicator(
+      cluster_data      = m$cd,
+      indicator_name    = "test",
+      population_raster = m$pop,
+      adm2_sf           = m$adm2,
+      n_samples         = 30,
+      return_draws      = TRUE,
+      cache_dir         = cache,
+      verbose           = FALSE
+    )
+  }
+  first <- run()
+  draws <- first$cell_predictions$draws
+  means <- terra::values(first$cell_predictions$mean, mat = FALSE)
+  expect_true(is.matrix(draws))
+  expect_equal(dim(draws), c(sum(!is.na(means)), 30L))
+  expect_lt(nrow(draws), length(means))
+  expect_equal(rowMeans(draws), means[!is.na(means)], ignore_attr = TRUE)
+
+  second <- run()
+  expect_true(second$inputs$loaded_from_cache)
+  expect_equal(second$cell_predictions$draws, draws)
+})
