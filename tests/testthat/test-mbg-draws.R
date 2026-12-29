@@ -99,6 +99,40 @@ test_that("without draws, group intervals are NA unless the value is fixed", {
   )))
 })
 
+test_that("area means and their draws use the same population weights", {
+  .skip_unless_spatial()
+  m <- .mock_draws()
+  cells <- setdiff(1:16, 1)
+  means <- m$grid
+  means[cells] <- rowMeans(m$draws)
+  # West: population in its second column three times the first. East: none.
+  pop <- terra::setValues(m$grid, rep(c(1, 3, 0, 0), 4))
+  weights <- .population_weights(pop, means)
+  column <- (cells - 1) %% 4
+  w <- c(1, 3, 0, 0)[column + 1]
+
+  got <- .areal_mean(means, m$polygons, weights)
+  # the pixel without a prediction has no weight
+  expect_equal(got[1], sum(rowMeans(m$draws) * w) / sum(w))
+  # no population: plain average
+  expect_equal(got[2], mean(m$draws[column > 1, ]))
+  draws <- .areal_draws(m$draws, m$grid, m$polygons, weights)
+  expect_equal(rowMeans(draws), got)
+
+  # without weights, every pixel counts equally
+  expect_null(.population_weights(NULL, means))
+  expect_equal(
+    .areal_mean(means, m$polygons),
+    terra::extract(means, m$polygons, fun = mean, na.rm = TRUE)[[2]]
+  )
+
+  # population on a larger grid is lined up with the predictions
+  expect_equal(
+    terra::values(.population_weights(terra::extend(pop, 2), means)),
+    terra::values(weights)
+  )
+})
+
 # ---- Final dataset and derived indicators ----------------------------------
 
 .mock_estimates <- function(name, draws, polygons, pop = c(100, 300)) {
@@ -187,12 +221,12 @@ test_that("derived indicators get their interval from the product of draws", {
     csb_any = matrix(stats::rnorm(800, 60, 2), nrow = 2),
     act_am = matrix(stats::rnorm(800, 50, 2), nrow = 2)
   )
-  run <- function(draws, cache = FALSE) {
+  run <- function(draws, cache = FALSE, ...) {
     suppressMessages(.compute_derived_rasters(
       raster_paths = paths, primary_sf = m$polygons,
       output_dirs = list(rasters = out), country_iso3 = "AAA",
       survey_year = 2022, survey_type = "DHS", cache = cache,
-      mbg_draws = draws
+      mbg_draws = draws, ...
     ))
   }
   first <- run(draws)
@@ -205,4 +239,21 @@ test_that("derived indicators get their interval from the product of draws", {
   )
   expect_equal(run(draws, cache = TRUE)$mbg_estimates$eff_cm_any, est)
   expect_true(all(is.na(run(list())$mbg_estimates$eff_cm_any$eff_cm_any_lower)))
+
+  # weighted by population unless switched off, also from the cache
+  care <- terra::rast(paths$csb_any$mean) * 1
+  care[terra::colFromCell(care, 1:16) == 2] <- 0.2
+  care <- terra::mask(care, m$grid)
+  terra::writeRaster(care, paths$csb_any$mean, overwrite = TRUE)
+  pop <- terra::setValues(m$grid, rep(c(3, 1, 1, 1), 4))
+  west <- function(...) {
+    run(draws, pop_rast = pop, ...)$mbg_estimates$eff_cm_any$eff_cm_any_mean[1]
+  }
+  # three pixels at 30% with weight 3, four at 10% with weight 1
+  weighted <- (3 * 3 * 30 + 4 * 10) / (3 * 3 + 4)
+  expect_equal(west(), weighted, tolerance = 1e-6)
+  expect_equal(west(cache = TRUE), weighted, tolerance = 1e-6)
+  expect_equal(
+    west(population_weighted = FALSE), (3 * 30 + 4 * 10) / 7, tolerance = 1e-6
+  )
 })

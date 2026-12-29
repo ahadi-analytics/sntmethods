@@ -52,6 +52,64 @@
 }
 
 
+#' Population weights on the grid of a prediction raster
+#'
+#' Pixels without a prediction get no weight.
+#'
+#' @param population SpatRaster of population, or NULL for no weights.
+#' @param prediction SpatRaster that defines the grid and its missing pixels.
+#' @return SpatRaster, or NULL if `population` is NULL.
+#' @noRd
+.population_weights <- function(population, prediction) {
+  if (is.null(population)) return(NULL)
+  same_size <- isTRUE(all.equal(
+    terra::res(population), terra::res(prediction)
+  ))
+  population |>
+    terra::resample(prediction, method = if (same_size) "near" else "bilinear") |>
+    terra::mask(prediction)
+}
+
+
+#' Mean of a raster over polygons, weighted if weights are given
+#'
+#' Polygons without any weight, such as districts with no recorded population,
+#' get the unweighted mean.
+#'
+#' @param raster SpatRaster to average.
+#' @param polygons sf object.
+#' @param weights SpatRaster from `.population_weights()`, or NULL.
+#' @return Numeric vector, one value per polygon.
+#' @noRd
+.areal_mean <- function(raster, polygons, weights = NULL) {
+  over <- function(x, fun) {
+    terra::extract(x, polygons, fun = fun, na.rm = TRUE)[[2]]
+  }
+  plain <- over(raster, mean)
+  if (is.null(weights)) return(plain)
+  total <- over(weights, sum)
+  ifelse(
+    is.na(total) | total <= 0, plain, over(raster * weights, sum) / total
+  )
+}
+
+
+#' Draws that belong to `.areal_mean()`
+#'
+#' @inheritParams .aggregate_draws
+#' @noRd
+.areal_draws <- function(draws, id_raster, polygons, weights = NULL) {
+  out <- .aggregate_draws(draws, id_raster, polygons, weights)
+  empty <- is.na(out[, 1])
+  if (!is.null(weights) && any(empty)) {
+    out[empty, ] <- .aggregate_draws(
+      draws, id_raster, polygons[empty, ]
+    )
+  }
+  out
+}
+
+
 #' 95% interval of each row of a draws matrix
 #'
 #' @return Matrix with columns `lower` and `upper`. Rows with missing draws

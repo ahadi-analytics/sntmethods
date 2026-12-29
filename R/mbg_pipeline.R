@@ -211,6 +211,12 @@ NULL
 #' @param debug Logical. If TRUE, prints additional
 #'   diagnostic messages for troubleshooting.
 #'   Default: FALSE.
+#' @param population_weighted Logical. If TRUE (default), each admin unit's
+#'   estimate is the mean of its pixels weighted by the indicator's population
+#'   raster, as in [fit_mbg_indicator()]. If FALSE, every pixel counts equally,
+#'   as in versions before this argument was added. Units without any population
+#'   always use the unweighted mean. Regional and national estimates weight
+#'   their admin units by population in both cases.
 #' @return A list containing:
 #'   \itemize{
 #'     \item final_dataset: Named list with `adm0`, `adm1`, and `adm2` (or `adm3`)
@@ -281,7 +287,8 @@ run_mbg_pipeline <- function(
   custom_csb_indicator = NULL,
   on_unresolved_type = c("ask", "skip", "abort"),
   verbose = TRUE,
-  debug = FALSE
+  debug = FALSE,
+  population_weighted = TRUE
 ) {
 
   csb_priority_method <- match.arg(csb_priority_method)
@@ -971,6 +978,7 @@ run_mbg_pipeline <- function(
             custom_csb_indicator = custom_csb_indicator,
             verbose = verbose,
             debug = debug,
+            population_weighted = population_weighted,
             progress_callback = function(ind_name) {
               sub_count <<- sub_count + 1L
               cb_count <<- cb_count + 1L
@@ -1061,7 +1069,8 @@ run_mbg_pipeline <- function(
         save_rasters = save_rasters,
         cache = cache,
         pop_rast = pop_rast_u5 %||% pop_rast,
-        mbg_draws = year_results$mbg_draws
+        mbg_draws = year_results$mbg_draws,
+        population_weighted = population_weighted
       )
       derived <- if (isTRUE(debug)) {
         do.call(.compute_derived_rasters, derived_args)
@@ -1680,6 +1689,7 @@ run_mbg_pipeline <- function(
   custom_csb_indicator = NULL,
   verbose,
   debug = FALSE,
+  population_weighted = TRUE,
   progress_callback = NULL
 ) {
   # Select population raster based on indicator's target population
@@ -1843,7 +1853,8 @@ run_mbg_pipeline <- function(
             pop_type = ind_pop_type,
             save_rasters = save_rasters,
             cache = cache,
-            debug = debug
+            debug = debug,
+            population_weighted = population_weighted
           )
         }, error = function(e) {
           cli::cli_alert_warning("MBG failed for {ind_name}: {e$message}")
@@ -2402,7 +2413,8 @@ run_mbg_pipeline <- function(
           pop_type = mbg_pop_type,
           save_rasters = save_rasters,
           cache = cache,
-          debug = debug
+          debug = debug,
+          population_weighted = population_weighted
         )
       }, error = function(e) {
         cli::cli_alert_warning("MBG failed for {ind_name}: {e$message}")
@@ -2649,7 +2661,8 @@ run_mbg_pipeline <- function(
   pop_type = "all",
   save_rasters,
   cache,
-  debug = FALSE
+  debug = FALSE,
+  population_weighted = TRUE
 ) {
   # Validate population raster
 
@@ -2737,9 +2750,12 @@ run_mbg_pipeline <- function(
       pop_col <- paste0(indicator_name, "_pop")
       multiplier <- .mbg_indicator_multiplier(indicator_name)
 
-      mean_values <- terra::extract(
-        cached_rasters$mean, primary_sf, fun = mean, na.rm = TRUE
-      )[[2]] * multiplier
+      weights <- .population_weights(
+        if (isTRUE(population_weighted)) pop_rast, cached_rasters$mean
+      )
+      mean_values <- .areal_mean(
+        cached_rasters$mean, primary_sf, weights
+      ) * multiplier
       mean_values[is.nan(mean_values)] <- NA_real_
       admin_draws <- if (fs::file_exists(draws_file)) readRDS(draws_file)
 
@@ -2915,8 +2931,11 @@ run_mbg_pipeline <- function(
   pop_values[is.na(pop_values) | pop_values <= 0] <- NA_real_
 
   # Interval of each admin unit's own draws, not the average of pixel bounds
-  admin_draws <- .aggregate_draws(
-    cell_preds$cell_draws, id_raster, primary_sf
+  weights <- .population_weights(
+    if (isTRUE(population_weighted)) pop_rast, cell_preds$cell_pred_mean
+  )
+  admin_draws <- .areal_draws(
+    cell_preds$cell_draws, id_raster, primary_sf, weights
   ) * multiplier
   interval <- .draws_interval(admin_draws)
   if (save_rasters) saveRDS(admin_draws, draws_file)
@@ -2924,9 +2943,9 @@ run_mbg_pipeline <- function(
   adm_estimates <- primary_sf |>
     sf::st_drop_geometry() |>
     dplyr::mutate(
-      !!mean_col := terra::extract(
-        cell_preds$cell_pred_mean, primary_sf, fun = mean, na.rm = TRUE
-      )[[2]] * multiplier,
+      !!mean_col := .areal_mean(
+        cell_preds$cell_pred_mean, primary_sf, weights
+      ) * multiplier,
       !!lower_col := interval[, "lower"],
       !!upper_col := interval[, "upper"],
       !!pop_col := pop_values
@@ -2964,6 +2983,8 @@ run_mbg_pipeline <- function(
 #' @param cache Logical. Reuse cached derived rasters.
 #' @param mbg_draws Named list of admin-level draws for the component
 #'   indicators, from \code{.run_single_mbg()}. Intervals are NA without them.
+#' @param population_weighted Logical. If TRUE, weights pixels by
+#'   \code{pop_rast} when it is given.
 #' @param derived_pairs Named list of pairs to multiply.
 #'   Each pair must have \code{csb} and \code{act} keys
 #'   naming component indicators in \code{raster_paths}.
@@ -2983,6 +3004,7 @@ run_mbg_pipeline <- function(
   cache = FALSE,
   pop_rast = NULL,
   mbg_draws = list(),
+  population_weighted = TRUE,
   derived_pairs = list(
     eff_cm_any = list(
       csb = "csb_any", act = "act_am"
@@ -3057,9 +3079,10 @@ run_mbg_pipeline <- function(
 
         pop_col <- paste0(derived_name, "_pop")
 
-        mean_values <- terra::extract(
-          prod_mean, primary_sf, fun = mean, na.rm = TRUE
-        )[[2]] * 100
+        weights <- .population_weights(
+          if (isTRUE(population_weighted)) pop_rast, prod_mean
+        )
+        mean_values <- .areal_mean(prod_mean, primary_sf, weights) * 100
         draws <- .product_draws(pair, mean_values)
         interval <- .interval_columns(draws, length(mean_values))
         adm_estimates <- primary_sf |>
@@ -3147,9 +3170,10 @@ run_mbg_pipeline <- function(
       upper_col <- paste0(derived_name, "_upper")
       pop_col   <- paste0(derived_name, "_pop")
 
-      mean_values <- terra::extract(
-        prod_mean, primary_sf, fun = mean, na.rm = TRUE
-      )[[2]] * 100
+      weights <- .population_weights(
+        if (isTRUE(population_weighted)) pop_rast, prod_mean
+      )
+      mean_values <- .areal_mean(prod_mean, primary_sf, weights) * 100
       draws <- .product_draws(pair, mean_values)
       interval <- .interval_columns(draws, length(mean_values))
       adm_estimates <- primary_sf |>

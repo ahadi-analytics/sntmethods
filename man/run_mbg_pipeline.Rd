@@ -37,7 +37,8 @@ run_mbg_pipeline(
   custom_csb_indicator = NULL,
   on_unresolved_type = c("ask", "skip", "abort"),
   verbose = TRUE,
-  debug = FALSE
+  debug = FALSE,
+  population_weighted = TRUE
 )
 }
 \arguments{
@@ -215,6 +216,13 @@ Default: NULL (disabled).}
 \item{debug}{Logical. If TRUE, prints additional
 diagnostic messages for troubleshooting.
 Default: FALSE.}
+
+\item{population_weighted}{Logical. If TRUE (default), each admin unit's
+estimate is the mean of its pixels weighted by the indicator's population
+raster, as in \code{\link[=fit_mbg_indicator]{fit_mbg_indicator()}}. If FALSE, every pixel counts equally,
+as in versions before this argument was added. Units without any population
+always use the unweighted mean. Regional and national estimates weight
+their admin units by population in both cases.}
 }
 \value{
 A list containing:

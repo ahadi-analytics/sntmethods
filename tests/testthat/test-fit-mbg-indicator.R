@@ -600,3 +600,58 @@ test_that("run_mbg_pipeline model step takes intervals from draws and cache", {
   third <- run()
   expect_false(is.null(third$cell_predictions))
 })
+
+test_that("run_mbg_pipeline model step weights pixels by population", {
+  .skip_unless_spatial()
+  testthat::skip_if_not_installed("sn")
+  testthat::skip_if_not_installed("arrow")
+  testthat::skip_on_cran()
+  m <- .mock_low_prevalence()
+  # prevalence and population both rise from west to east
+  m$cd$indicator <- round(m$cd$samplesize * (m$cd$x - 30) * 2)
+  east <- terra::init(m$pop, "x")
+  pop <- terra::mask((east - 29.9)^3 * 1000, m$pop)
+  out <- tempfile("mbg")
+  dir.create(out)
+  on.exit(unlink(out, recursive = TRUE), add = TRUE)
+  pop_file <- file.path(out, "pop.tif")
+  terra::writeRaster(pop, pop_file)
+  run <- function(...) {
+    suppressMessages(.run_single_mbg(
+      cluster_dt   = data.table::as.data.table(m$cd),
+      adm2_sf      = m$adm2,
+      pop_rast     = terra::rast(pop_file),
+      indicator_name = "test",
+      output_dirs  = list(intermediate = out, rasters = out),
+      country_iso3 = "AAA",
+      survey_year  = 2022,
+      save_rasters = TRUE,
+      cache        = TRUE,
+      ...
+    ))
+  }
+  over <- function(r, fun) {
+    terra::extract(r, m$adm2, fun = fun, na.rm = TRUE)[[2]]
+  }
+  scale <- .mbg_indicator_multiplier("test")
+
+  plain <- run(population_weighted = FALSE)
+  pixels <- plain$cell_predictions$cell_pred_mean
+  expect_equal(plain$adm_estimates$test_mean, scale * over(pixels, mean))
+
+  # results saved without weights are not reused for weighted estimates
+  weighted <- run()
+  expect_false(is.null(weighted$cell_predictions))
+  pixels <- weighted$cell_predictions$cell_pred_mean
+  est <- weighted$adm_estimates
+  expect_equal(
+    est$test_mean, scale * over(pixels * pop, sum) / over(pop, sum),
+    tolerance = 1e-5
+  )
+  expect_true(all(est$test_mean > scale * over(pixels, mean)))
+  expect_equal(rowMeans(weighted$admin_draws), est$test_mean)
+
+  again <- run()
+  expect_null(again$cell_predictions)
+  expect_equal(again$adm_estimates, est, tolerance = 1e-5)
+})
