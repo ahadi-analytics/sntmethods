@@ -6,6 +6,8 @@ globalVariables(
     ".env",
     ":=",
     ".row_id",
+    ".draw_row",
+    ".interval",
     ".should_fallback",
     ".active_key",
     ".temp_key",

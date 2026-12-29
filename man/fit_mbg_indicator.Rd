@@ -154,7 +154,9 @@ one per \code{output_levels} entry, with columns \code{
 reverse-geocoding the median cluster coordinate against
 \code{adm0_sf} (or \code{rnaturalearth} as a fallback) and
 resolved via \code{countrycode}. They fall back to \code{NA}
-when the lookup fails.}
+when the lookup fails. \code{mean} is population-weighted.
+      \code{lower} and \code{upper} are the 2.5\% and 97.5\% quantiles of
+      the area's own population-weighted draws.}
 \item{\code{model_runner}}{The fitted \code{MbgModelRunner}
 object, or \code{NULL} if loaded from cache.}
 \item{\code{id_raster}}{The pixel-id raster used by

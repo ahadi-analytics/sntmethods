@@ -129,7 +129,9 @@
 #'       reverse-geocoding the median cluster coordinate against
 #'       \code{adm0_sf} (or \code{rnaturalearth} as a fallback) and
 #'       resolved via \code{countrycode}. They fall back to \code{NA}
-#'       when the lookup fails.}
+#'       when the lookup fails. \code{mean} is population-weighted.
+#'       \code{lower} and \code{upper} are the 2.5\% and 97.5\% quantiles of
+#'       the area's own population-weighted draws.}
 #'     \item{\code{model_runner}}{The fitted \code{MbgModelRunner}
 #'       object, or \code{NULL} if loaded from cache.}
 #'     \item{\code{id_raster}}{The pixel-id raster used by
@@ -655,6 +657,31 @@ fit_mbg_indicator <- function(
     )
   }
 
+  # Population-weighted aggregation. Align population to the prediction grid
+  # (resample if extents/resolutions differ) and use it as weights.
+  pop_aligned <- tryCatch(
+    terra::resample(population_raster, id_raster, method = "bilinear"),
+    error = function(e) population_raster
+  )
+  .pop_weighted <- function(rast, lvl) {
+    lvl_sf <- admin_inputs[[lvl]]
+    num <- terra::extract(rast * pop_aligned, lvl_sf,
+                          fun = sum, na.rm = TRUE)[[2]]
+    den <- terra::extract(pop_aligned, lvl_sf,
+                          fun = sum, na.rm = TRUE)[[2]]
+    ifelse(is.na(den) | den <= 0, NA_real_, num / den)
+  }
+  .level_draws <- function(draws) {
+    stats::setNames(
+      lapply(output_levels, function(lvl) {
+        .aggregate_draws(draws, id_raster, admin_inputs[[lvl]], pop_aligned)
+      }),
+      output_levels
+    )
+  }
+  # Draws for each area, needed for the intervals in step 8
+  admin_draws <- NULL
+
   cell_pred_loaded <- FALSE
   cell_preds <- list(mean = NULL, lower = NULL, upper = NULL, draws = NULL)
   model_runner <- NULL
@@ -675,7 +702,22 @@ fit_mbg_indicator <- function(
     draws_ok <- !isTRUE(return_draws) ||
       (is.matrix(cached$draws) && nrow(cached$draws) == expected_draw_rows)
 
+    # Caches made before area draws were stored, or for other areas or another
+    # population raster, cannot give intervals for these areas
     if (cache_ok && draws_ok) {
+      if (is.matrix(cached$draws) &&
+            nrow(cached$draws) == expected_draw_rows) {
+        admin_draws <- .level_draws(cached$draws)
+      } else {
+        mean_rast <- terra::setValues(id_raster, cached$mean_vec)
+        admin_ok <- all(vapply(output_levels, function(lvl) {
+          .draws_match(cached$admin_draws[[lvl]], .pop_weighted(mean_rast, lvl))
+        }, logical(1)))
+        if (admin_ok) admin_draws <- cached$admin_draws[output_levels]
+      }
+    }
+
+    if (cache_ok && draws_ok && !is.null(admin_draws)) {
       if (verbose) cli::cli_alert_info("Using cached cell predictions ({indicator_name})")
       cell_preds$mean  <- terra::setValues(id_raster, cached$mean_vec)
       cell_preds$lower <- terra::setValues(id_raster, cached$lower_vec)
@@ -683,7 +725,13 @@ fit_mbg_indicator <- function(
       if (isTRUE(return_draws)) cell_preds$draws <- cached$draws
       cell_pred_loaded <- TRUE
     } else if (verbose) {
-      reason <- if (!cache_ok) "shape mismatch" else "draws missing"
+      reason <- if (!cache_ok) {
+        "shape mismatch"
+      } else if (!draws_ok) {
+        "draws missing"
+      } else {
+        "no draws for these areas"
+      }
       cli::cli_alert_warning(
         "Cached cell predictions ignored ({reason}); refitting model."
       )
@@ -753,6 +801,7 @@ fit_mbg_indicator <- function(
     cell_preds$lower <- .as_rast(cp$cell_pred_lower)
     cell_preds$upper <- .as_rast(cp$cell_pred_upper)
     if (isTRUE(return_draws)) cell_preds$draws <- cp$cell_draws
+    admin_draws <- .level_draws(cp$cell_draws)
 
     # Cache cell predictions
     if (!is.null(cell_pred_cache)) {
@@ -761,6 +810,7 @@ fit_mbg_indicator <- function(
         lower_vec = terra::values(cell_preds$lower, mat = FALSE),
         upper_vec = terra::values(cell_preds$upper, mat = FALSE),
         draws     = if (isTRUE(return_draws)) cp$cell_draws else NULL,
+        admin_draws = admin_draws,
         meta = list(
           indicator_name = indicator_name,
           n_samples = n_samples, seed = seed,
@@ -801,23 +851,9 @@ fit_mbg_indicator <- function(
     )[[2]]
     pop_vals[is.na(pop_vals) | pop_vals <= 0] <- NA_real_
 
-    # Population-weighted aggregation. Align population to the prediction
-    # grid (resample if extents/resolutions differ) and use it as weights.
-    pop_aligned <- tryCatch(
-      terra::resample(population_raster, cell_preds$mean, method = "bilinear"),
-      error = function(e) population_raster
-    )
-    .pop_weighted <- function(rast) {
-      num <- terra::extract(rast * pop_aligned, lvl_sf,
-                            fun = sum, na.rm = TRUE)[[2]]
-      den <- terra::extract(pop_aligned, lvl_sf,
-                            fun = sum, na.rm = TRUE)[[2]]
-      out <- ifelse(is.na(den) | den <= 0, NA_real_, num / den)
-      out
-    }
-    mean_vec  <- .pop_weighted(cell_preds$mean)  * multiplier
-    lower_vec <- .pop_weighted(cell_preds$lower) * multiplier
-    upper_vec <- .pop_weighted(cell_preds$upper) * multiplier
+    mean_vec <- .pop_weighted(cell_preds$mean, lvl) * multiplier
+    # Interval of the area's own draws, not the average of pixel bounds
+    interval <- .draws_interval(admin_draws[[lvl]]) * multiplier
 
     admin_long[[lvl]] <- tibble::tibble(
       indicator       = indicator_name,
@@ -826,8 +862,8 @@ fit_mbg_indicator <- function(
       admin_id        = as.character(id_vec),
       admin_name      = as.character(nm_vec),
       mean            = mean_vec,
-      lower           = lower_vec,
-      upper           = upper_vec,
+      lower           = interval[, "lower"],
+      upper           = interval[, "upper"],
       population      = pop_vals,
       country_iso3    = if (is.null(iso3_norm)) NA_character_ else iso3_norm,
       country_iso2    = if (is.null(iso2_norm)) NA_character_ else iso2_norm,

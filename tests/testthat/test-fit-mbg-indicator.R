@@ -486,3 +486,117 @@ test_that("fit_mbg_indicator returns draws and reuses them from the cache", {
   expect_true(second$inputs$loaded_from_cache)
   expect_equal(second$cell_predictions$draws, draws)
 })
+
+# ---- Intervals for areas ---------------------------------------------------
+
+test_that("fit_mbg_indicator takes area intervals from the area's draws", {
+  .skip_unless_spatial()
+  testthat::skip_if_not_installed("sn")
+  testthat::skip_if_not_installed("qs2")
+  testthat::skip_if_not_installed("arrow")
+  testthat::skip_on_cran()
+  m <- .mock_low_prevalence()
+  cache <- tempfile("mbg")
+  dir.create(cache)
+  on.exit(unlink(cache, recursive = TRUE), add = TRUE)
+  run <- function(adm2 = m$adm2, return_draws = FALSE) {
+    fit_mbg_indicator(
+      cluster_data      = m$cd,
+      indicator_name    = "test",
+      population_raster = m$pop,
+      adm2_sf           = adm2,
+      n_samples         = 200,
+      return_draws      = return_draws,
+      cache_dir         = cache,
+      verbose           = FALSE
+    )
+  }
+  first <- run()
+  adm2 <- first$admin$adm2
+
+  # independent calculation from mbg's own aggregation of the same draws
+  by_mbg <- mbg::aggregate_draws_to_polygons(
+    draws_matrix      = first$model_runner$grid_cell_predictions$cell_draws,
+    aggregation_table = first$aggregation_tables$adm2,
+    aggregation_cols  = "polygon_id",
+    method            = "weighted.mean",
+    weighting_raster  = terra::resample(m$pop, first$id_raster)
+  )
+  scale <- first$inputs$indicator_unit_scale
+  by_mbg <- as.matrix(by_mbg[, -1]) * scale
+  expect_equal(
+    adm2$lower, apply(by_mbg, 1, stats::quantile, 0.025, names = FALSE),
+    tolerance = 0.02
+  )
+  expect_equal(
+    adm2$upper, apply(by_mbg, 1, stats::quantile, 0.975, names = FALSE),
+    tolerance = 0.02
+  )
+
+  # narrower than the average of the pixel bounds
+  pixel <- function(r) {
+    terra::extract(r, m$adm2, fun = mean, na.rm = TRUE)[[2]]
+  }
+  pixel_width <- scale * (
+    pixel(first$cell_predictions$upper) - pixel(first$cell_predictions$lower)
+  )
+  expect_true(all(adm2$upper - adm2$lower < pixel_width))
+
+  # the cache gives the same intervals, although pixel draws are not stored
+  second <- run()
+  expect_true(second$inputs$loaded_from_cache)
+  expect_equal(second$admin$adm2, adm2)
+
+  # ... but is not used for other areas
+  other <- m$adm2[c(2, 1, 3, 4), ]
+  expect_false(run(other)$inputs$loaded_from_cache)
+})
+
+test_that("run_mbg_pipeline model step takes intervals from draws and cache", {
+  .skip_unless_spatial()
+  testthat::skip_if_not_installed("sn")
+  testthat::skip_if_not_installed("arrow")
+  testthat::skip_on_cran()
+  m <- .mock_low_prevalence()
+  out <- tempfile("mbg")
+  dir.create(out)
+  on.exit(unlink(out, recursive = TRUE), add = TRUE)
+  pop_file <- file.path(out, "pop.tif")
+  terra::writeRaster(m$pop, pop_file)
+  run <- function() {
+    suppressMessages(.run_single_mbg(
+      cluster_dt   = data.table::as.data.table(m$cd),
+      adm2_sf      = m$adm2,
+      pop_rast     = terra::rast(pop_file),
+      indicator_name = "test",
+      output_dirs  = list(intermediate = out, rasters = out),
+      country_iso3 = "AAA",
+      survey_year  = 2022,
+      save_rasters = TRUE,
+      cache        = TRUE
+    ))
+  }
+  first <- run()
+  est <- first$adm_estimates
+  expect_equal(rowMeans(first$admin_draws), est$test_mean)
+  expect_equal(
+    est$test_upper,
+    apply(first$admin_draws, 1, stats::quantile, 0.975, names = FALSE)
+  )
+  pixel_width <- terra::extract(
+    first$cell_predictions$cell_pred_upper -
+      first$cell_predictions$cell_pred_lower,
+    m$adm2, fun = mean, na.rm = TRUE
+  )[[2]] * .mbg_indicator_multiplier("test")
+  expect_true(all(est$test_upper - est$test_lower < pixel_width))
+
+  # cached: no refit, same intervals
+  second <- run()
+  expect_null(second$cell_predictions)
+  expect_equal(second$adm_estimates, est, tolerance = 1e-5)
+
+  # rasters saved by an older version have no draws: refit
+  file.remove(list.files(out, "_draws.rds$", full.names = TRUE))
+  third <- run()
+  expect_false(is.null(third$cell_predictions))
+})

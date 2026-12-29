@@ -884,6 +884,7 @@ run_mbg_pipeline <- function(
     year_results <- list(
       cluster_data = list(),
       mbg_estimates = list(),
+      mbg_draws = list(),
       raster_paths = list()
     )
 
@@ -1029,6 +1030,7 @@ run_mbg_pipeline <- function(
         for (name in names(ind_results$mbg_estimates)) {
           mbg_est <- ind_results$mbg_estimates[[name]]
           year_results$mbg_estimates[[name]] <- mbg_est
+          year_results$mbg_draws[[name]] <- ind_results$mbg_draws[[name]]
         }
 
         for (name in names(ind_results$raster_paths)) {
@@ -1058,7 +1060,8 @@ run_mbg_pipeline <- function(
         survey_type = current_survey_type,
         save_rasters = save_rasters,
         cache = cache,
-        pop_rast = pop_rast_u5 %||% pop_rast
+        pop_rast = pop_rast_u5 %||% pop_rast,
+        mbg_draws = year_results$mbg_draws
       )
       derived <- if (isTRUE(debug)) {
         do.call(.compute_derived_rasters, derived_args)
@@ -1072,6 +1075,7 @@ run_mbg_pipeline <- function(
       }
       for (name in names(derived$mbg_estimates)) {
         year_results$mbg_estimates[[name]] <- derived$mbg_estimates[[name]]
+        year_results$mbg_draws[[name]] <- derived$mbg_draws[[name]]
         processed_indicators <- c(processed_indicators, name)
       }
       for (name in names(derived$raster_paths)) {
@@ -1133,6 +1137,7 @@ run_mbg_pipeline <- function(
     year_dataset <- .build_final_dataset(
       adm2_sf = adm2_aligned,
       mbg_estimates = year_results$mbg_estimates,
+      mbg_draws = year_results$mbg_draws,
       cluster_data = year_results$cluster_data,
       survey_year = current_year,
       survey_type = current_survey_type,
@@ -1711,6 +1716,7 @@ run_mbg_pipeline <- function(
   results <- list(
     cluster_data = list(),
     mbg_estimates = list(),
+    mbg_draws = list(),
     raster_paths = list(),
     skipped = NULL  # Will contain skip reason if indicator was skipped
   )
@@ -1845,6 +1851,7 @@ run_mbg_pipeline <- function(
         })
         if (!is.null(mbg_result)) {
           results$mbg_estimates[[ind_name]] <- mbg_result$adm_estimates
+          results$mbg_draws[[ind_name]] <- mbg_result$admin_draws
           if (save_rasters && !is.null(mbg_result$raster_path)) {
             results$raster_paths[[ind_name]] <- mbg_result$raster_path
           }
@@ -2404,6 +2411,7 @@ run_mbg_pipeline <- function(
 
       if (!is.null(mbg_result)) {
         results$mbg_estimates[[ind_name]] <- mbg_result$adm_estimates
+        results$mbg_draws[[ind_name]] <- mbg_result$admin_draws
         if (save_rasters && !is.null(mbg_result$raster_path)) {
           results$raster_paths[[ind_name]] <- mbg_result$raster_path
         }
@@ -2678,6 +2686,11 @@ run_mbg_pipeline <- function(
     lower = fs::path(output_dirs$rasters, paste0(raster_base, "_lower.tif")),
     upper = fs::path(output_dirs$rasters, paste0(raster_base, "_upper.tif"))
   )
+  # Posterior draws averaged over each admin unit, needed for the intervals
+  draws_file <- fs::path(
+    output_dirs$intermediate,
+    paste0(raster_base, "_", aggregation_level, "_draws.rds")
+  )
 
   # Determine primary polygon based on aggregation level
   if (isTRUE(debug)) cli::cli_alert_info("MBG aggregation level: {.val {aggregation_level}}")
@@ -2724,32 +2737,42 @@ run_mbg_pipeline <- function(
       pop_col <- paste0(indicator_name, "_pop")
       multiplier <- .mbg_indicator_multiplier(indicator_name)
 
-      # Extract population totals per admin unit
-      pop_values <- terra::extract(
-        pop_rast, primary_sf, fun = sum, na.rm = TRUE
-      )[[2]]
-      pop_values[is.na(pop_values) | pop_values <= 0] <- NA_real_
+      mean_values <- terra::extract(
+        cached_rasters$mean, primary_sf, fun = mean, na.rm = TRUE
+      )[[2]] * multiplier
+      mean_values[is.nan(mean_values)] <- NA_real_
+      admin_draws <- if (fs::file_exists(draws_file)) readRDS(draws_file)
 
-      adm_estimates <- primary_sf |>
-        sf::st_drop_geometry() |>
-        dplyr::mutate(
-          !!mean_col := terra::extract(
-            cached_rasters$mean, primary_sf, fun = mean, na.rm = TRUE
-          )[[2]] * multiplier,
-          !!lower_col := terra::extract(
-            cached_rasters$lower, primary_sf, fun = mean, na.rm = TRUE
-          )[[2]] * multiplier,
-          !!upper_col := terra::extract(
-            cached_rasters$upper, primary_sf, fun = mean, na.rm = TRUE
-          )[[2]] * multiplier,
-          !!pop_col := pop_values
-        )
+      # Rasters saved without matching draws cannot give intervals for admin
+      # units, so the model is refitted below
+      if (.draws_match(admin_draws, mean_values, 1e-4 * multiplier)) {
+        interval <- .draws_interval(admin_draws)
 
-      return(list(
-        adm_estimates = adm_estimates,
-        raster_path = expected_raster_paths,
-        cell_predictions = NULL
-      ))
+        # Extract population totals per admin unit
+        pop_values <- terra::extract(
+          pop_rast, primary_sf, fun = sum, na.rm = TRUE
+        )[[2]]
+        pop_values[is.na(pop_values) | pop_values <= 0] <- NA_real_
+
+        adm_estimates <- primary_sf |>
+          sf::st_drop_geometry() |>
+          dplyr::mutate(
+            !!mean_col := mean_values,
+            !!lower_col := interval[, "lower"],
+            !!upper_col := interval[, "upper"],
+            !!pop_col := pop_values
+          )
+
+        return(list(
+          adm_estimates = adm_estimates,
+          admin_draws = admin_draws,
+          raster_path = expected_raster_paths,
+          cell_predictions = NULL
+        ))
+      }
+      cli::cli_alert_info(
+        "No matching draws for the cached {.val {indicator_name}} rasters; refitting the model."
+      )
     }
   }
 
@@ -2891,23 +2914,27 @@ run_mbg_pipeline <- function(
   )[[2]]
   pop_values[is.na(pop_values) | pop_values <= 0] <- NA_real_
 
+  # Interval of each admin unit's own draws, not the average of pixel bounds
+  admin_draws <- .aggregate_draws(
+    cell_preds$cell_draws, id_raster, primary_sf
+  ) * multiplier
+  interval <- .draws_interval(admin_draws)
+  if (save_rasters) saveRDS(admin_draws, draws_file)
+
   adm_estimates <- primary_sf |>
     sf::st_drop_geometry() |>
     dplyr::mutate(
       !!mean_col := terra::extract(
         cell_preds$cell_pred_mean, primary_sf, fun = mean, na.rm = TRUE
       )[[2]] * multiplier,
-      !!lower_col := terra::extract(
-        cell_preds$cell_pred_lower, primary_sf, fun = mean, na.rm = TRUE
-      )[[2]] * multiplier,
-      !!upper_col := terra::extract(
-        cell_preds$cell_pred_upper, primary_sf, fun = mean, na.rm = TRUE
-      )[[2]] * multiplier,
+      !!lower_col := interval[, "lower"],
+      !!upper_col := interval[, "upper"],
       !!pop_col := pop_values
     )
 
   list(
     adm_estimates = adm_estimates,
+    admin_draws = admin_draws,
     raster_path = raster_path,
     cell_predictions = cell_preds
   )
@@ -2935,6 +2962,8 @@ run_mbg_pipeline <- function(
 #' @param save_rasters Logical. If TRUE, writes derived
 #'   rasters to disk.
 #' @param cache Logical. Reuse cached derived rasters.
+#' @param mbg_draws Named list of admin-level draws for the component
+#'   indicators, from \code{.run_single_mbg()}. Intervals are NA without them.
 #' @param derived_pairs Named list of pairs to multiply.
 #'   Each pair must have \code{csb} and \code{act} keys
 #'   naming component indicators in \code{raster_paths}.
@@ -2953,6 +2982,7 @@ run_mbg_pipeline <- function(
   save_rasters = TRUE,
   cache = FALSE,
   pop_rast = NULL,
+  mbg_draws = list(),
   derived_pairs = list(
     eff_cm_any = list(
       csb = "csb_any", act = "act_am"
@@ -2964,10 +2994,34 @@ run_mbg_pipeline <- function(
 ) {
   result <- list(
     mbg_estimates = list(),
+    mbg_draws = list(),
     raster_paths = list()
   )
 
   pairs <- derived_pairs
+
+  # Draws of the product for each admin unit. The two components come from
+  # separate models, so their draws can be paired. Multiplying admin-level
+  # draws leaves out how the components vary together within the unit; scaling
+  # to the estimate from the product raster corrects the level for that.
+  .product_draws <- function(pair, estimate) {
+    csb <- mbg_draws[[pair$csb]]
+    act <- mbg_draws[[pair$act]]
+    if (is.null(csb) || is.null(act) || !identical(dim(csb), dim(act))) {
+      cli::cli_alert_warning(
+        "No draws for {.val {pair$csb}} and {.val {pair$act}}; intervals for their product are NA."
+      )
+      return(NULL)
+    }
+    draws <- csb * act
+    centre <- rowMeans(draws)
+    scale <- ifelse(centre > 0, estimate / centre, 0)
+    pmin(draws * scale, 100)
+  }
+  .interval_columns <- function(draws, n) {
+    if (is.null(draws)) draws <- matrix(NA_real_, n, 1)
+    .draws_interval(draws)
+  }
 
   for (derived_name in names(pairs)) {
     pair <- pairs[[derived_name]]
@@ -2995,9 +3049,7 @@ run_mbg_pipeline <- function(
       )
 
       tryCatch({
-        prod_mean  <- terra::rast(expected_paths$mean)
-        prod_lower <- terra::rast(expected_paths$lower)
-        prod_upper <- terra::rast(expected_paths$upper)
+        prod_mean <- terra::rast(expected_paths$mean)
 
         mean_col  <- paste0(derived_name, "_mean")
         lower_col <- paste0(derived_name, "_lower")
@@ -3005,18 +3057,17 @@ run_mbg_pipeline <- function(
 
         pop_col <- paste0(derived_name, "_pop")
 
+        mean_values <- terra::extract(
+          prod_mean, primary_sf, fun = mean, na.rm = TRUE
+        )[[2]] * 100
+        draws <- .product_draws(pair, mean_values)
+        interval <- .interval_columns(draws, length(mean_values))
         adm_estimates <- primary_sf |>
           sf::st_drop_geometry() |>
           dplyr::mutate(
-            !!mean_col := terra::extract(
-              prod_mean, primary_sf, fun = mean, na.rm = TRUE
-            )[[2]] * 100,
-            !!lower_col := terra::extract(
-              prod_lower, primary_sf, fun = mean, na.rm = TRUE
-            )[[2]] * 100,
-            !!upper_col := terra::extract(
-              prod_upper, primary_sf, fun = mean, na.rm = TRUE
-            )[[2]] * 100
+            !!mean_col := mean_values,
+            !!lower_col := interval[, "lower"],
+            !!upper_col := interval[, "upper"]
           )
 
         # Extract population totals per admin unit (if pop_rast available)
@@ -3029,6 +3080,7 @@ run_mbg_pipeline <- function(
         }
 
         result$mbg_estimates[[derived_name]] <- adm_estimates
+        result$mbg_draws[[derived_name]] <- draws
         result$raster_paths[[derived_name]] <- expected_paths
         cli::cli_alert_success(
           "Derived indicator {.val {derived_name}} loaded from cache"
@@ -3095,18 +3147,17 @@ run_mbg_pipeline <- function(
       upper_col <- paste0(derived_name, "_upper")
       pop_col   <- paste0(derived_name, "_pop")
 
+      mean_values <- terra::extract(
+        prod_mean, primary_sf, fun = mean, na.rm = TRUE
+      )[[2]] * 100
+      draws <- .product_draws(pair, mean_values)
+      interval <- .interval_columns(draws, length(mean_values))
       adm_estimates <- primary_sf |>
         sf::st_drop_geometry() |>
         dplyr::mutate(
-          !!mean_col := terra::extract(
-            prod_mean, primary_sf, fun = mean, na.rm = TRUE
-          )[[2]] * 100,
-          !!lower_col := terra::extract(
-            prod_lower, primary_sf, fun = mean, na.rm = TRUE
-          )[[2]] * 100,
-          !!upper_col := terra::extract(
-            prod_upper, primary_sf, fun = mean, na.rm = TRUE
-          )[[2]] * 100
+          !!mean_col := mean_values,
+          !!lower_col := interval[, "lower"],
+          !!upper_col := interval[, "upper"]
         )
 
       # Extract population totals per admin unit (if pop_rast available)
@@ -3119,6 +3170,7 @@ run_mbg_pipeline <- function(
       }
 
       result$mbg_estimates[[derived_name]] <- adm_estimates
+      result$mbg_draws[[derived_name]] <- draws
       if (!is.null(derived_raster_paths)) {
         result$raster_paths[[derived_name]] <- derived_raster_paths
       }
@@ -3488,8 +3540,11 @@ run_mbg_pipeline <- function(
   aggregation_level = "adm2",
   cluster_interview_months = NULL,
   csb_priority_method = "all",
-  custom_csb_indicator = NULL
+  custom_csb_indicator = NULL,
+  mbg_draws = list()
 ) {
+  # Estimates before any rescaling, to rescale the draws in the same way
+  raw_estimates <- mbg_estimates
   base_sf <- if (aggregation_level == "adm3") adm3_sf else adm2_sf
   primary_col <- if (aggregation_level == "adm3") "adm3" else "adm2"
 
@@ -3561,6 +3616,31 @@ run_mbg_pipeline <- function(
         )
       )
     }
+  }
+
+  # Give the draws the same rescaling as the estimates
+  .rescale_draws <- function(ind_name) {
+    draws <- mbg_draws[[ind_name]]
+    mean_col <- paste0(ind_name, "_mean")
+    old <- raw_estimates[[ind_name]][[mean_col]]
+    new <- mbg_estimates[[ind_name]][[mean_col]]
+    if (is.null(draws) || identical(old, new)) return(draws)
+    if (length(new) != nrow(draws)) return(NULL)
+    multiplier <- .mbg_indicator_multiplier(
+      ind_name, custom_csb_indicator = custom_csb_indicator
+    )
+    pmin(draws * ifelse(old > 0, new / old, 0), multiplier)
+  }
+  any_rescaled <- !identical(
+    raw_estimates[["csb_any"]], mbg_estimates[["csb_any"]]
+  )
+  mbg_draws <- stats::setNames(
+    lapply(names(mbg_draws), .rescale_draws), names(mbg_draws)
+  )
+  # csb_any was replaced by 100% - csb_none, so its draws are too
+  if (any_rescaled && !is.null(mbg_draws[["csb_none"]])) {
+    mbg_draws[["csb_any"]] <-
+      .mbg_indicator_multiplier("csb_none") - mbg_draws[["csb_none"]]
   }
 
   # ---- Resolve admin column names in shapefile ----
@@ -3706,7 +3786,10 @@ run_mbg_pipeline <- function(
         ci_l  = dplyr::all_of(lower_col),
         ci_u  = dplyr::all_of(upper_col)
       ) |>
-      dplyr::mutate(indicator_code = ind_name)
+      dplyr::mutate(
+        indicator_code = ind_name,
+        .draw_row = dplyr::row_number()
+      )
 
     # Population-based numerator/denominator (every district gets values)
     if (has_pop) {
@@ -3820,44 +3903,32 @@ run_mbg_pipeline <- function(
 
   has_month <- "median_survey_month" %in% names(primary_long)
 
-  # adm1: population-weighted mean of primary-level estimates
-  adm1_long <- primary_long |>
-    dplyr::group_by(
-      dplyr::across(dplyr::all_of(c(meta_cols, "adm0", "adm1", desc_cols)))
-    ) |>
-    dplyr::summarise(
-      point       = .safe_wmean(point, denominator),
-      ci_l        = .safe_wmean(ci_l, denominator),
-      ci_u        = .safe_wmean(ci_u, denominator),
-      numerator   = sum(numerator, na.rm = TRUE),
-      denominator = sum(denominator, na.rm = TRUE),
-      survey_numerator   = sum(survey_numerator, na.rm = TRUE),
-      survey_denominator = sum(survey_denominator, na.rm = TRUE),
-      n_survey_clusters  = sum(n_survey_clusters, na.rm = TRUE),
-      median_survey_month = if (has_month) {
-        as.integer(stats::median(median_survey_month, na.rm = TRUE))
-      } else {
-        NA_integer_
-      },
-      .groups = "drop"
+  no_draws <- setdiff(
+    unique(primary_long$indicator_code[primary_long$ci_u > 0]),
+    names(Filter(Negate(is.null), mbg_draws))
+  )
+  no_draws <- no_draws[!is.na(no_draws)]
+  if (length(no_draws) > 0) {
+    cli::cli_alert_warning(
+      "No posterior draws for {.val {no_draws}}; regional and national intervals are NA."
     )
+  }
 
-  # adm2: built only when the primary level is finer than adm2. Without
-  # it, an adm3 run returns adm0, adm1 and adm3 and silently drops the
-  # district level, which is where most programme decisions are made.
-  adm2_long <- NULL
-
-  if (aggregation_level == "adm3" && "adm2" %in% names(primary_long)) {
-    adm2_long <- primary_long |>
+  # Population-weighted mean of primary-level estimates. The interval comes from
+  # the same weighted mean of the draws, not from averaging the bounds.
+  .roll_up <- function(group_cols) {
+    primary_long |>
       dplyr::group_by(
-        dplyr::across(
-          dplyr::all_of(c(meta_cols, "adm0", "adm1", "adm2", desc_cols))
-        )
+        dplyr::across(dplyr::all_of(c(meta_cols, group_cols, desc_cols)))
       ) |>
       dplyr::summarise(
+        .interval = list(.group_interval(
+          mbg_draws[[indicator_code[1]]], .draw_row,
+          point, denominator, ci_l, ci_u
+        )),
         point       = .safe_wmean(point, denominator),
-        ci_l        = .safe_wmean(ci_l, denominator),
-        ci_u        = .safe_wmean(ci_u, denominator),
+        ci_l        = .interval[[1]][1],
+        ci_u        = .interval[[1]][2],
         numerator   = sum(numerator, na.rm = TRUE),
         denominator = sum(denominator, na.rm = TRUE),
         survey_numerator   = sum(survey_numerator, na.rm = TRUE),
@@ -3869,30 +3940,22 @@ run_mbg_pipeline <- function(
           NA_integer_
         },
         .groups = "drop"
-      )
+      ) |>
+      dplyr::select(-".interval")
   }
 
-  # adm0: population-weighted mean of all primary-level estimates
-  adm0_long <- primary_long |>
-    dplyr::group_by(
-      dplyr::across(dplyr::all_of(c(meta_cols, "adm0", desc_cols)))
-    ) |>
-    dplyr::summarise(
-      point       = .safe_wmean(point, denominator),
-      ci_l        = .safe_wmean(ci_l, denominator),
-      ci_u        = .safe_wmean(ci_u, denominator),
-      numerator   = sum(numerator, na.rm = TRUE),
-      denominator = sum(denominator, na.rm = TRUE),
-      survey_numerator   = sum(survey_numerator, na.rm = TRUE),
-      survey_denominator = sum(survey_denominator, na.rm = TRUE),
-      n_survey_clusters  = sum(n_survey_clusters, na.rm = TRUE),
-      median_survey_month = if (has_month) {
-        as.integer(stats::median(median_survey_month, na.rm = TRUE))
-      } else {
-        NA_integer_
-      },
-      .groups = "drop"
-    )
+  adm1_long <- .roll_up(c("adm0", "adm1"))
+
+  # adm2: built only when the primary level is finer than adm2. Without
+  # it, an adm3 run returns adm0, adm1 and adm3 and silently drops the
+  # district level, which is where most programme decisions are made.
+  adm2_long <- NULL
+  if (aggregation_level == "adm3" && "adm2" %in% names(primary_long)) {
+    adm2_long <- .roll_up(c("adm0", "adm1", "adm2"))
+  }
+
+  adm0_long <- .roll_up("adm0")
+  primary_long$.draw_row <- NULL
 
   # ---- Join indicator metadata from dhs_dictionary() ----
   #
